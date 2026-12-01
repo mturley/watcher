@@ -178,6 +178,13 @@ func defaultGHHTTP(endpoint string) ghHTTP {
 	return ghHTTP{ctx: context.Background(), hc: &http.Client{}, endpoint: endpoint}
 }
 
+// prChunkSize caps how many PRs share one batched GraphQL query. GitHub
+// aborts a GraphQL query at roughly ten seconds of execution; a single query
+// covering every subscribed PR crossed that ceiling once the list reached the
+// mid teens, returning 504 (or a truncated 200), which discarded the whole
+// poll. Five keeps a chunk comfortably under a few seconds.
+const prChunkSize = 5
+
 // FetchPRs fetches PR data for multiple PRs in a single batched GraphQL query.
 // Optional apiURL parameter allows overriding the GitHub API endpoint (for testing).
 func FetchPRs(token string, prs []PRRef, apiURL ...string) ([]PRData, *RateLimit, error) {
@@ -188,11 +195,48 @@ func FetchPRs(token string, prs []PRRef, apiURL ...string) ([]PRData, *RateLimit
 	return fetchPRs(defaultGHHTTP(ep), token, prs)
 }
 
+// fetchPRs splits the PRs into chunks of prChunkSize and runs one batched
+// query per chunk, merging the results. A chunk that fails costs only its own
+// PRs: the surviving chunks are returned, mirroring the partial-success
+// handling inside a single batch below. Only a poll where nothing at all came
+// back is reported as an error, so the poller still surfaces a real outage.
 func fetchPRs(h ghHTTP, token string, prs []PRRef) ([]PRData, *RateLimit, error) {
 	if len(prs) == 0 {
 		return nil, nil, fmt.Errorf("no PRs to fetch")
 	}
 
+	var (
+		all       []PRData
+		rateLimit *RateLimit
+		lastErr   error
+		failed    int
+		chunks    int
+	)
+	for start := 0; start < len(prs); start += prChunkSize {
+		end := start + prChunkSize
+		if end > len(prs) {
+			end = len(prs)
+		}
+		chunks++
+		data, rl, err := fetchPRChunk(h, token, prs[start:end])
+		if err != nil {
+			lastErr, failed = err, failed+1
+			continue
+		}
+		all = append(all, data...)
+		// The smallest remaining any chunk saw is the honest number to
+		// report: every chunk spent from the same budget.
+		if rl != nil && (rateLimit == nil || rl.Remaining < rateLimit.Remaining) {
+			rateLimit = rl
+		}
+	}
+	if failed == chunks {
+		return nil, nil, lastErr
+	}
+	return all, rateLimit, nil
+}
+
+func fetchPRChunk(h ghHTTP, token string, prs []PRRef) ([]PRData, *RateLimit, error) {
 	query := buildBatchedPRQuery(prs)
 
 	reqBody := map[string]interface{}{
@@ -353,6 +397,13 @@ func buildBatchedPRQuery(prs []PRRef) string {
                   databaseId
                 }
               }
+            }
+          }
+        }
+        headChecks: commits(last: 1) {
+          nodes {
+            commit {
+              oid
               statusCheckRollup {
                 contexts(first: 100) {
                   totalCount
@@ -485,11 +536,15 @@ type prNode struct {
 			Login string `json:"login"`
 		} `json:"owner"`
 	} `json:"headRepository"`
-	Reviews        reviewsConnection       `json:"reviews"`
-	Comments       commentsConnection      `json:"comments"`
-	ReviewThreads  reviewThreadsConnection `json:"reviewThreads"`
-	Commits        commitsConnection       `json:"commits"`
-	MergedBy       *authorNode             `json:"mergedBy"`
+	Reviews       reviewsConnection       `json:"reviews"`
+	Comments      commentsConnection      `json:"comments"`
+	ReviewThreads reviewThreadsConnection `json:"reviewThreads"`
+	Commits       commitsConnection       `json:"commits"`
+	// HeadChecks carries the head commit's check rollup alone. The rollup
+	// is the expensive half of the query and only the head commit's is ever
+	// read, so it is no longer asked for on every commit in Commits.
+	HeadChecks     commitsConnection `json:"headChecks"`
+	MergedBy       *authorNode       `json:"mergedBy"`
 	ReviewRequests struct {
 		Nodes []struct {
 			RequestedReviewer struct {
@@ -718,8 +773,8 @@ func parsePRNode(node *prNode, owner, repo string) PRData {
 	}
 
 	// Parse check runs from statusCheckRollup (includes workflow_run-triggered checks)
-	if len(node.Commits.Nodes) > 0 {
-		latestNode := node.Commits.Nodes[len(node.Commits.Nodes)-1]
+	if len(node.HeadChecks.Nodes) > 0 {
+		latestNode := node.HeadChecks.Nodes[len(node.HeadChecks.Nodes)-1]
 		if latestNode.Commit.StatusCheckRollup != nil {
 			rollup := latestNode.Commit.StatusCheckRollup.Contexts
 			data.CheckRunsTotalCount = rollup.TotalCount
